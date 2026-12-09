@@ -322,7 +322,18 @@
                         同步雲端
                     </button>
                 </div>
-                <p class="mt-2 text-[10px] leading-relaxed text-zinc-500">輸入 Email 後自動同步；離線變更會在恢復連線後同步。首次同步會將未分配的本機 QR 歸入此 Email。Email 只作資料分區，不是登入驗證；bucket 公開，請勿存放敏感相片。</p>
+                <p id="cloud-sync-status" class="mt-2 hidden whitespace-pre-line text-[11px] leading-relaxed break-words text-emerald-400"></p>
+                <p class="mt-2 text-[10px] leading-relaxed text-zinc-500">輸入 Email 後自動同步；離線變更會在恢復連線後同步。所有圖片會先轉成 JPEG，以 Base64 存入 Supabase 資料表。Email 只作資料分區，不是登入驗證，知道你 Email 的人都可能讀取，請勿存放敏感相片。</p>
+                <div class="mt-2 flex gap-2">
+                    <button type="button" onclick="exportJson()"
+                            class="flex-1 rounded-xl border border-zinc-600 bg-zinc-700/80 px-3 py-2 text-xs font-bold text-zinc-200 transition active:scale-95">
+                        <i class="fa-solid fa-file-export"></i> 匯出 JSON
+                    </button>
+                    <label class="flex flex-1 cursor-pointer items-center justify-center rounded-xl border border-zinc-600 bg-zinc-700/80 px-3 py-2 text-xs font-bold text-zinc-200 transition active:scale-95">
+                        <i class="fa-solid fa-file-import mr-1"></i> 匯入 JSON
+                        <input type="file" accept="application/json,.json" class="hidden" onchange="importJson(event)">
+                    </label>
+                </div>
             </section>
 
             <!-- 新增按鈕列 -->
@@ -691,15 +702,16 @@
             if (!serialized) return [];
             const pending = JSON.parse(serialized);
             if (!Array.isArray(pending)) throw new Error('待同步刪除清單格式錯誤');
-            return pending.filter(entry => entry && typeof entry.id === 'string');
+            return pending
+                .filter(entry => entry && typeof entry.id === 'string')
+                .map(entry => ({ id: entry.id, deletedAt: Number(entry.deletedAt) || Date.now() }));
         }
 
         function queuePhotoDeletion(item) {
             if (!item.ownerEmail) return false;
             const pending = getPendingPhotoDeletes(item.ownerEmail);
-            const entry = pending.find(deleted => deleted.id === item.id);
-            if (!entry) {
-                pending.push({ id: item.id, storagePath: item.storagePath || null });
+            if (!pending.some(entry => entry.id === item.id)) {
+                pending.push({ id: item.id, deletedAt: Date.now() });
                 localStorage.setItem(pendingPhotoDeletesKey(item.ownerEmail), JSON.stringify(pending));
             }
             return true;
@@ -713,6 +725,7 @@
             else localStorage.removeItem(key);
         }
 
+        // ========== Supabase REST ==========
         function supabaseHeaders(extraHeaders = {}) {
             return {
                 apikey: SUPABASE_ANON_KEY,
@@ -733,75 +746,6 @@
             return response;
         }
 
-        function photoObjectPath(email, id) {
-            return `${email}/${id}.jpg`;
-        }
-
-        function encodeStorageObjectPath(path) {
-            return path.split('/').map(segment => encodeURIComponent(segment)).join('/');
-        }
-
-        async function uploadPhotoObject(path, blob) {
-            const encodedPath = encodeStorageObjectPath(path);
-            const response = await fetch(`${SUPABASE_URL}/storage/v1/object/${SUPABASE_BUCKET}/${encodedPath}`, {
-                method: 'POST',
-                headers: supabaseHeaders({ 'Content-Type': blob.type || 'image/jpeg' }),
-                body: blob
-            });
-            if (response.ok) return;
-
-            const detail = await response.text();
-            let error;
-            try {
-                error = JSON.parse(detail);
-            } catch (_) {
-                error = null;
-            }
-            if (response.status === 409 || (error && error.error === 'Duplicate')) {
-                await supabaseFetch(`/storage/v1/object/public/${SUPABASE_BUCKET}/${encodedPath}`);
-                return;
-            }
-            throw new Error(`Supabase ${response.status}: ${detail || response.statusText}`);
-        }
-
-        async function deletePhotoObject(path) {
-            const response = await supabaseFetch(`/storage/v1/object/${SUPABASE_BUCKET}`, {
-                method: 'DELETE',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ prefixes: [path] })
-            });
-            const detail = await response.text();
-            let removed;
-            try {
-                removed = JSON.parse(detail);
-            } catch (_) {
-                removed = null;
-            }
-            const fileName = path.split('/').pop();
-            if (Array.isArray(removed) && removed.some(file =>
-                file && typeof file.name === 'string' &&
-                (file.name === path || file.name === fileName || file.name.endsWith(`/${fileName}`))
-            )) return;
-
-            const verification = await fetch(
-                `${SUPABASE_URL}/storage/v1/object/public/${SUPABASE_BUCKET}/${encodeStorageObjectPath(path)}?verify=${Date.now()}`,
-                { method: 'HEAD', cache: 'no-store', headers: supabaseHeaders({ 'Cache-Control': 'no-cache' }) }
-            );
-            if (verification.status === 404) return;
-            if (!verification.ok) {
-                const errorText = await verification.text();
-                let error;
-                try {
-                    error = JSON.parse(errorText);
-                } catch (_) {
-                    error = null;
-                }
-                if (error && String(error.statusCode) === '404' && /object not found/i.test(error.message || '')) return;
-                throw new Error(`Supabase ${verification.status}: ${errorText || verification.statusText}`);
-            }
-            throw new Error(`Storage API 未回報已刪除檔案（${detail || '沒有刪除紀錄'}）：${path}`);
-        }
-
         function blobToDataUrl(blob) {
             return new Promise((resolve, reject) => {
                 const reader = new FileReader();
@@ -809,6 +753,177 @@
                 reader.onerror = () => reject(reader.error || new Error('圖片讀取失敗'));
                 reader.readAsDataURL(blob);
             });
+        }
+
+        /**
+         * 任何圖片 → JPEG dataURL（白底）。已經是 JPEG 就原樣返回。
+         * minSize：太細嘅圖（例如 240px 嘅 QR）以整數倍放大並關閉平滑，保持方格銳利。
+         */
+        function ensureJpegDataUrl(dataUrl, { maxSize = 1600, minSize = 0, quality = 0.9 } = {}) {
+            return new Promise((resolve, reject) => {
+                if (/^data:image\/jpe?g/i.test(dataUrl)) { resolve(dataUrl); return; }
+                const img = new Image();
+                img.onerror = () => reject(new Error('圖片無法轉成 JPEG'));
+                img.onload = () => {
+                    try {
+                        let w = img.naturalWidth || img.width;
+                        let h = img.naturalHeight || img.height;
+                        if (!w || !h) throw new Error('圖片尺寸無效');
+                        const longest = Math.max(w, h);
+                        let smooth = true;
+                        if (minSize && longest < minSize) {
+                            const factor = Math.ceil(minSize / longest);
+                            w *= factor; h *= factor;
+                            smooth = false;
+                        } else if (longest > maxSize) {
+                            const ratio = maxSize / longest;
+                            w = Math.round(w * ratio); h = Math.round(h * ratio);
+                        }
+                        const canvas = document.createElement('canvas');
+                        canvas.width = w;
+                        canvas.height = h;
+                        const ctx = canvas.getContext('2d');
+                        ctx.fillStyle = '#ffffff';
+                        ctx.fillRect(0, 0, w, h);
+                        ctx.imageSmoothingEnabled = smooth;
+                        ctx.drawImage(img, 0, 0, w, h);
+                        resolve(canvas.toDataURL('image/jpeg', quality));
+                    } catch (err) {
+                        reject(err);
+                    }
+                };
+                img.src = dataUrl;
+            });
+        }
+
+        // ========== 雲端資料格式 ==========
+        // 每張圖片 = notepad_data 一行：
+        //   id   = "qr:<email>:<itemId>"
+        //   data = { itemId, ownerEmail, name, category, notes, createdAt, updatedAt, dataUrl(JPEG Base64) }
+        // 刪除 = 寫入「墓碑」行 data = { itemId, ownerEmail, deleted:true, updatedAt }（唔需要 DELETE 權限）
+        function cloudRowId(email, itemId) {
+            return `qr:${email}:${itemId}`;
+        }
+
+        async function cloudListRemote(email) {
+            const query = new URLSearchParams({
+                select: 'id,itemId:data->>itemId,updatedAt:data->>updatedAt,deleted:data->>deleted',
+                'data->>ownerEmail': `eq.${email}`
+            });
+            const response = await supabaseFetch(`/rest/v1/${SUPABASE_TABLE}?${query.toString()}`);
+            const rows = await response.json();
+            const map = new Map();
+            for (const row of rows) {
+                if (!row || !row.itemId) continue;
+                map.set(row.itemId, {
+                    updatedAt: Number(row.updatedAt) || 0,
+                    deleted: row.deleted === 'true'
+                });
+            }
+            return map;
+        }
+
+        async function cloudFetchItem(email, itemId) {
+            const query = new URLSearchParams({ select: 'data', id: `eq.${cloudRowId(email, itemId)}` });
+            const response = await supabaseFetch(`/rest/v1/${SUPABASE_TABLE}?${query.toString()}`);
+            const rows = await response.json();
+            const data = rows[0] && rows[0].data;
+            if (!data || typeof data.dataUrl !== 'string') throw new Error('雲端資料缺少圖片內容');
+            return data;
+        }
+
+        async function cloudUpsert(email, itemId, data) {
+            await supabaseFetch(`/rest/v1/${SUPABASE_TABLE}?on_conflict=id`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Prefer: 'resolution=merge-duplicates,return=minimal'
+                },
+                body: JSON.stringify({
+                    id: cloudRowId(email, itemId),
+                    data,
+                    updated_at: new Date().toISOString()
+                })
+            });
+        }
+
+        function cloudUploadItem(email, item) {
+            return cloudUpsert(email, item.id, {
+                itemId: item.id,
+                ownerEmail: email,
+                name: item.name || '未命名',
+                category: item.category || '其他',
+                notes: item.notes || '',
+                createdAt: item.createdAt,
+                updatedAt: item.updatedAt,
+                dataUrl: item.dataUrl
+            });
+        }
+
+        function cloudUploadTombstone(email, deletion) {
+            return cloudUpsert(email, deletion.id, {
+                itemId: deletion.id,
+                ownerEmail: email,
+                deleted: true,
+                updatedAt: deletion.deletedAt
+            });
+        }
+
+        function setCloudStatus(text, isError = false) {
+            const el = document.getElementById('cloud-sync-status');
+            if (!el) return;
+            el.textContent = text;
+            el.className = 'mt-2 text-[11px] leading-relaxed break-words ' + (isError ? 'text-rose-400' : 'text-emerald-400');
+        }
+
+        /** 本機所有非 JPEG 圖片（例如舊版「產生 QR」存入嘅 PNG）轉做 JPEG */
+        async function normalizeLocalImages(items, errors) {
+            for (const item of items) {
+                if (!item.dataUrl || /^data:image\/jpe?g/i.test(item.dataUrl)) continue;
+                try {
+                    item.dataUrl = await ensureJpegDataUrl(item.dataUrl, { minSize: 480, quality: 0.92 });
+                    item.updatedAt = Date.now();
+                    delete item.storagePath;
+                    await dbAdd(item);
+                } catch (e) {
+                    errors.push(`「${item.name || item.id}」轉 JPEG 失敗：${e.message}`);
+                }
+            }
+        }
+
+        /** 一次性：由舊版（Storage bucket + photos_<email> 清單）匯入圖片 */
+        async function migrateLegacyCloud(email, localById, pendingIds, errors) {
+            const flagKey = `kumamon_legacy_migrated_${email}`;
+            if (localStorage.getItem(flagKey)) return;
+            const query = new URLSearchParams({ select: 'data', id: `eq.photos_${email}` });
+            const response = await supabaseFetch(`/rest/v1/${SUPABASE_TABLE}?${query.toString()}`);
+            const rows = await response.json();
+            const photos = rows[0] && rows[0].data && Array.isArray(rows[0].data.photos) ? rows[0].data.photos : [];
+            for (const photo of photos) {
+                if (!photo || !photo.id || localById.has(photo.id) || pendingIds.has(photo.id)) continue;
+                try {
+                    const path = `${email}/${photo.id}.jpg`.split('/').map(encodeURIComponent).join('/');
+                    const imageResponse = await supabaseFetch(`/storage/v1/object/public/${SUPABASE_BUCKET}/${path}`);
+                    const dataUrl = await ensureJpegDataUrl(await blobToDataUrl(await imageResponse.blob()), { minSize: 480, quality: 0.92 });
+                    const createdAt = Number(photo.createdAt) || Date.now();
+                    const item = {
+                        id: photo.id,
+                        name: photo.name || '未命名',
+                        category: photo.category || '其他',
+                        notes: photo.notes || '',
+                        dataUrl,
+                        createdAt,
+                        updatedAt: createdAt,
+                        ownerEmail: email
+                    };
+                    await dbAdd(item);
+                    myQRItems.push(item);
+                    localById.set(item.id, item);
+                } catch (e) {
+                    errors.push(`舊資料「${photo.name || photo.id}」：${e.message}`);
+                }
+            }
+            localStorage.setItem(flagKey, '1');
         }
 
         async function syncPhotosToCloud(options = {}) {
@@ -831,98 +946,119 @@
             cloudSyncInProgress = true;
             button.disabled = true;
             button.textContent = '同步中...';
+            const errors = [];
+            const stats = { up: 0, down: 0, del: 0 };
             try {
                 const allItems = await dbGetAll();
                 myQRItems = allItems.filter(item => !item.ownerEmail || item.ownerEmail === email);
-                const rowId = `photos_${email}`;
-                const query = new URLSearchParams({ select: 'id,data', id: `eq.${rowId}` });
-                const response = await supabaseFetch(`/rest/v1/${SUPABASE_TABLE}?${query.toString()}`);
-                const rows = await response.json();
-                const remotePhotos = rows[0] && rows[0].data && Array.isArray(rows[0].data.photos)
-                    ? rows[0].data.photos
-                    : [];
-                const pendingDeletes = getPendingPhotoDeletes(email);
-                const pendingDeleteIds = new Set(pendingDeletes.map(entry => entry.id));
-                let pendingDeletesChanged = false;
-                for (const deletion of pendingDeletes) {
-                    if (!deletion.storagePath && remotePhotos.some(photo => photo && photo.id === deletion.id)) {
-                        deletion.storagePath = photoObjectPath(email, deletion.id);
-                        pendingDeletesChanged = true;
-                    }
+
+                // 本機整理：歸屬 Email、補 updatedAt、統一轉 JPEG
+                for (const item of myQRItems) {
+                    let changed = false;
+                    if (!item.ownerEmail) { item.ownerEmail = email; changed = true; }
+                    if (!item.updatedAt) { item.updatedAt = item.createdAt || Date.now(); changed = true; }
+                    if (changed) await dbAdd(item);
                 }
-                if (pendingDeletesChanged) {
-                    localStorage.setItem(pendingPhotoDeletesKey(email), JSON.stringify(pendingDeletes));
-                }
+                await normalizeLocalImages(myQRItems, errors);
+
+                const pending = getPendingPhotoDeletes(email);
+                const pendingIds = new Set(pending.map(entry => entry.id));
                 const localById = new Map(myQRItems.map(item => [item.id, item]));
 
-                for (const remote of remotePhotos) {
-                    if (!remote || !remote.id || localById.has(remote.id) || pendingDeleteIds.has(remote.id)) continue;
-                    const path = photoObjectPath(email, remote.id);
-                    const imageResponse = await supabaseFetch(`/storage/v1/object/public/${SUPABASE_BUCKET}/${encodeStorageObjectPath(path)}`);
-                    const item = {
-                        id: remote.id,
-                        name: remote.name || '未命名',
-                        category: remote.category || '其他',
-                        notes: remote.notes || '',
-                        dataUrl: await blobToDataUrl(await imageResponse.blob()),
-                        createdAt: Number(remote.createdAt) || Date.now(),
-                        ownerEmail: email,
-                        storagePath: path
-                    };
-                    await dbAdd(item);
-                    myQRItems.push(item);
-                    localById.set(item.id, item);
+                // 0. 舊版資料一次性匯入（失敗唔阻止同步）
+                try {
+                    await migrateLegacyCloud(email, localById, pendingIds, errors);
+                } catch (e) {
+                    errors.push(`舊版資料匯入失敗：${e.message}`);
                 }
 
-                const photos = [];
-                for (const item of myQRItems) {
-                    const path = photoObjectPath(email, item.id);
-                    item.ownerEmail = email;
-                    if (item.dataUrl) {
-                        const image = await fetch(item.dataUrl);
-                        const blob = await image.blob();
-                        await uploadPhotoObject(path, blob);
-                        item.storagePath = path;
+                // 1. 取得雲端清單（只攞 id / 時間，唔攞圖片）
+                const remote = await cloudListRemote(email);
+
+                // 2. 推送本機刪除（墓碑）
+                const stillPending = [];
+                for (const deletion of pending) {
+                    try {
+                        await cloudUploadTombstone(email, deletion);
+                        stats.del++;
+                    } catch (e) {
+                        stillPending.push(deletion);
+                        errors.push(`刪除失敗：${e.message}`);
+                    }
+                }
+                if (stillPending.length) localStorage.setItem(pendingPhotoDeletesKey(email), JSON.stringify(stillPending));
+                else localStorage.removeItem(pendingPhotoDeletesKey(email));
+
+                // 3. 雲端 → 本機
+                for (const [itemId, info] of remote) {
+                    if (pendingIds.has(itemId)) continue;
+                    const local = localById.get(itemId);
+                    if (info.deleted) {
+                        if (local && (local.updatedAt || 0) <= info.updatedAt) {
+                            await dbDelete(itemId);
+                            localById.delete(itemId);
+                            myQRItems = myQRItems.filter(i => i.id !== itemId);
+                            stats.del++;
+                        }
+                        continue;
+                    }
+                    if (local && (local.updatedAt || 0) >= info.updatedAt) continue;
+                    try {
+                        const data = await cloudFetchItem(email, itemId);
+                        const item = {
+                            id: itemId,
+                            name: data.name || '未命名',
+                            category: data.category || '其他',
+                            notes: data.notes || '',
+                            dataUrl: await ensureJpegDataUrl(data.dataUrl, { minSize: 480, quality: 0.92 }),
+                            createdAt: Number(data.createdAt) || Date.now(),
+                            updatedAt: Number(data.updatedAt) || info.updatedAt || Date.now(),
+                            ownerEmail: email
+                        };
                         await dbAdd(item);
-                    } else if (item.storagePath !== path) {
-                        throw new Error(`找不到「${item.name || item.id}」的本機圖片`);
+                        if (local) myQRItems = myQRItems.filter(i => i.id !== itemId);
+                        myQRItems.push(item);
+                        localById.set(itemId, item);
+                        stats.down++;
+                    } catch (e) {
+                        errors.push(`下載「${(local && local.name) || itemId}」失敗：${e.message}`);
                     }
-                    photos.push({
-                        id: item.id,
-                        name: item.name || '未命名',
-                        category: item.category || '其他',
-                        notes: item.notes || '',
-                        createdAt: item.createdAt,
-                        storagePath: path
-                    });
                 }
 
-                await supabaseFetch(`/rest/v1/${SUPABASE_TABLE}?on_conflict=id`, {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        Prefer: 'resolution=merge-duplicates,return=minimal'
-                    },
-                    body: JSON.stringify({
-                        id: rowId,
-                        data: { photos },
-                        updated_at: new Date().toISOString()
-                    })
-                });
-                for (const deletion of pendingDeletes) {
-                    if (deletion.storagePath) {
-                        await deletePhotoObject(photoObjectPath(email, deletion.id));
+                // 4. 本機 → 雲端（逐張獨立處理，一張失敗唔影響其他）
+                for (const item of myQRItems) {
+                    const info = remote.get(item.id);
+                    if (info && info.updatedAt >= (item.updatedAt || 0)) continue;
+                    if (!item.dataUrl) {
+                        errors.push(`「${item.name || item.id}」冇本機圖片`);
+                        continue;
+                    }
+                    try {
+                        await cloudUploadItem(email, item);
+                        stats.up++;
+                    } catch (e) {
+                        errors.push(`上傳「${item.name || item.id}」失敗：${e.message}`);
                     }
                 }
-                if (pendingDeletes.length) {
-                    localStorage.removeItem(pendingPhotoDeletesKey(email));
-                }
+
+                myQRItems.sort((a, b) => b.createdAt - a.createdAt);
                 renderMyQR();
-                if (!options.silent) showToast(`已同步 ${photos.length} 張 QR 圖片`);
+
+                const time = new Date().toLocaleTimeString('zh-HK', { hour: '2-digit', minute: '2-digit' });
+                const summary = `上傳 ${stats.up}・下載 ${stats.down}・刪除 ${stats.del}`;
+                if (errors.length) {
+                    console.error('Supabase sync errors', errors);
+                    setCloudStatus(`${time} 同步完成但有 ${errors.length} 個錯誤（${summary}）\n${errors.slice(0, 3).join('\n')}`, true);
+                    showToast(`同步有 ${errors.length} 個錯誤，詳情見 Email 欄下方`);
+                } else {
+                    setCloudStatus(`${time} 已同步（${summary}），共 ${myQRItems.length} 張`);
+                    if (!options.silent) showToast(`已同步 ${myQRItems.length} 張 QR 圖片`);
+                }
             } catch (error) {
-                console.error('Supabase photo sync failed', error);
-                const prefix = options.silent ? '自動同步失敗' : '雲端同步失敗';
-                showToast(`${prefix}；本機資料保留（${error.message}）`);
+                console.error('Supabase sync failed', error);
+                const time = new Date().toLocaleTimeString('zh-HK', { hour: '2-digit', minute: '2-digit' });
+                setCloudStatus(`${time} 雲端同步失敗；本機資料保留\n${error.message}`, true);
+                showToast(options.silent ? '自動同步失敗，詳情見 Email 欄下方' : '雲端同步失敗，詳情見 Email 欄下方');
             } finally {
                 cloudSyncInProgress = false;
                 button.disabled = false;
@@ -1401,7 +1537,8 @@
                 notes: '',
                 dataUrl,
                 ownerEmail: getCloudEmailValue() || null,
-                createdAt: Date.now()
+                createdAt: Date.now(),
+                updatedAt: Date.now()
             };
 
             try {
@@ -1479,6 +1616,7 @@
             item.name = document.getElementById('modal-name').value.trim() || '未命名';
             item.category = document.getElementById('modal-category').value;
             item.notes = document.getElementById('modal-notes').value.trim();
+            item.updatedAt = Date.now();
 
             try {
                 await dbAdd(item);
@@ -1615,6 +1753,95 @@
             }
         }
 
+        // ========== 匯出 / 匯入 JSON ==========
+        function exportJson() {
+            if (myQRItems.length === 0) {
+                showToast('目前沒有可匯出的圖片');
+                return;
+            }
+            try {
+                const payload = {
+                    app: 'kumamon-qr',
+                    version: 2,
+                    exportedAt: new Date().toISOString(),
+                    items: myQRItems.map(i => ({
+                        id: i.id,
+                        name: i.name || '未命名',
+                        category: i.category || '其他',
+                        notes: i.notes || '',
+                        createdAt: i.createdAt,
+                        updatedAt: i.updatedAt || i.createdAt,
+                        dataUrl: i.dataUrl
+                    }))
+                };
+                const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `熊本熊_QR_${new Date().toISOString().slice(0, 10)}.json`;
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(url), 5000);
+                showToast(`已匯出 ${myQRItems.length} 張（JSON）`);
+            } catch (e) {
+                console.error(e);
+                showToast('匯出失敗');
+            }
+        }
+
+        async function importJson(event) {
+            const file = event.target.files && event.target.files[0];
+            event.target.value = '';
+            if (!file) return;
+            try {
+                showToast('正在匯入...');
+                const parsed = JSON.parse(await file.text());
+                const list = Array.isArray(parsed) ? parsed : parsed && parsed.items;
+                if (!Array.isArray(list)) throw new Error('檔案格式不正確');
+
+                const email = getCloudEmailValue();
+                const existingById = new Map((await dbGetAll()).map(i => [i.id, i]));
+                const validCategories = CATEGORIES.filter(c => c !== '全部');
+                let added = 0, updated = 0, skipped = 0;
+
+                for (const raw of list) {
+                    if (!raw || typeof raw.id !== 'string' || typeof raw.dataUrl !== 'string' || !raw.dataUrl.startsWith('data:image/')) {
+                        skipped++;
+                        continue;
+                    }
+                    const createdAt = Number(raw.createdAt) || Date.now();
+                    const updatedAt = Number(raw.updatedAt) || createdAt;
+                    const existing = existingById.get(raw.id);
+                    if (existing && (existing.updatedAt || existing.createdAt || 0) >= updatedAt) {
+                        skipped++;
+                        continue;
+                    }
+                    try {
+                        const item = {
+                            id: raw.id,
+                            name: String(raw.name || '未命名').slice(0, 100),
+                            category: validCategories.includes(raw.category) ? raw.category : '其他',
+                            notes: String(raw.notes || '').slice(0, 500),
+                            dataUrl: await ensureJpegDataUrl(raw.dataUrl, { minSize: 480, quality: 0.92 }),
+                            ownerEmail: existing ? existing.ownerEmail : (email || null),
+                            createdAt,
+                            updatedAt
+                        };
+                        await dbAdd(item);
+                        if (existing) updated++; else added++;
+                    } catch (e) {
+                        console.error('Import item failed', raw.id, e);
+                        skipped++;
+                    }
+                }
+                await loadMyQR();
+                showToast(`匯入完成：新增 ${added}・更新 ${updated}・略過 ${skipped}`);
+                requestAutomaticCloudSync();
+            } catch (e) {
+                console.error(e);
+                showToast('匯入失敗：' + e.message);
+            }
+        }
+
         // ========== 產生 QR（使用本地 qrcodejs） ==========
         function generateQR() {
             const text = document.getElementById('gen-text').value.trim();
@@ -1674,14 +1901,24 @@
             const category = document.getElementById('gen-category').value;
             const id = 'qr_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
 
+            let jpegDataUrl;
+            try {
+                jpegDataUrl = await ensureJpegDataUrl(generatedQRDataUrl, { minSize: 480, quality: 0.95 });
+            } catch (e) {
+                console.error(e);
+                showToast('圖片轉換失敗');
+                return;
+            }
+
             const item = {
                 id,
                 name,
                 category,
                 notes: document.getElementById('gen-text').value.trim().slice(0, 100),
-                dataUrl: generatedQRDataUrl,
+                dataUrl: jpegDataUrl,
                 ownerEmail: getCloudEmailValue() || null,
-                createdAt: Date.now()
+                createdAt: Date.now(),
+                updatedAt: Date.now()
             };
 
             try {
