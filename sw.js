@@ -1,4 +1,4 @@
-const CACHE_NAME = 'kumamon-qr-v14-delete-result';
+const CACHE_NAME = 'kumamon-qr-v15-delete-result';
 const ASSETS = [
   './',
   './index.html',
